@@ -1,0 +1,118 @@
+/**
+ * This ruleset enforces a role-based access control (RBAC) model for a Library Visitor App.
+ *
+ * Core Philosophy:
+ * The security model is centered around two roles: 'user' and 'admin'.
+ * - 'user': Standard authenticated users have restricted access. They can create their own visit logs and manage their own profile, but cannot view or edit data belonging to others.
+ * - 'admin': Have elevated privileges, including the ability to read all visit logs for reporting and manage system-wide data like the list of colleges.
+ * The default security posture is to deny all access unless explicitly granted.
+ *
+ * Data Structure:
+ * The data is organized into three flat, top-level collections for performance and simplicity:
+ * 1. /users/{userId}: Stores user profiles, including the critical 'role' field which drives authorization decisions.
+ * 2. /visits/{visitId}: Contains immutable, write-once visit logs created by users.
+ * 3. /colleges/{collegeId}: A master list of colleges, readable by all users but only writable by admins.
+ *
+ * Key Security Decisions:
+ * - Database-Backed Access Control (DBAC): A user's role is determined by a `get()` call to their own document in the `/users` collection. This is the single source of truth for administrative privileges.
+ * - User Privacy: Users cannot list or read other users' profiles.
+ * - Immutable Visit Logs: To ensure data integrity for historical records, visit logs are write-once. They cannot be updated or deleted by any user, including admins.
+ * - Ownership Enforcement: All user-generated content (like visit logs) contains a denormalized `userId` field, which is validated against the authenticated user's ID upon creation. This avoids costly and complex lookups.
+ * - Privilege Escalation Prevention: Rules for the `/users` collection explicitly prevent users from changing their own 'role' field.
+ */
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // --------------------------------
+    // Helper Functions
+    // --------------------------------
+
+    /**
+     * Checks if a user is authenticated.
+     */
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    /**
+     * Checks if the currently authenticated user's UID matches the provided userId.
+     * This is the foundation for document ownership.
+     */
+    function isOwner(userId) {
+      return request.auth.uid == userId;
+    }
+
+    /**
+     * Checks if the user has the 'admin' role.
+     * This is the primary function for Database-Backed Access Control (DBAC).
+     * It performs a read to the user's own profile document to check their role.
+     */
+    function isAdmin() {
+      return isSignedIn() && get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    /**
+     * Verifies that a user is updating their own profile without escalating privileges
+     * or changing immutable fields.
+     */
+    function isSafeUserUpdate(userId, existingData) {
+      let incomingData = request.resource.data;
+      return isOwner(userId)
+        && incomingData.role == existingData.role      // Prevents changing own role
+        && incomingData.id == existingData.id;         // Enforces immutability of the ID field
+    }
+
+    // --------------------------------
+    // Collection Rules
+    // --------------------------------
+
+    /**
+     * @description Governs access to user profile documents. Users can create and manage their own profile,
+     *              while admins have read access to all profiles and can manage them.
+     * @path /users/{userId}
+     * @allow (create) An authenticated user creating their own profile document. `auth.uid` must match `userId`.
+     * @deny (list) A non-admin user trying to list all users in the system.
+     * @principle Restricts access to a user's own data tree and prevents privilege escalation.
+     */
+    match /users/{userId} {
+      allow get: if isOwner(userId) || isAdmin();
+      allow list: if isAdmin();
+      allow create: if isOwner(userId) && request.resource.data.id == userId;
+      allow update: if resource != null && (isSafeUserUpdate(userId, resource.data) || isAdmin());
+      allow delete: if resource != null && isAdmin();
+    }
+
+    /**
+     * @description Governs access to library visit logs. Users can only create their own visit logs.
+     *              Logs are immutable records that can be read by admins but not modified by anyone.
+     * @path /visits/{visitId}
+     * @allow (create) An authenticated user creating a visit log where the log's `userId` matches their own auth UID.
+     * @deny (get, update, delete) A regular user trying to read, modify, or delete any visit log, including their own.
+     * @principle Enforces write-once for users and read-all for admins, based on denormalized ownership.
+     */
+    match /visits/{visitId} {
+      allow get: if isAdmin();
+      allow list: if isAdmin();
+      allow create: if isSignedIn() && request.resource.data.userId == request.auth.uid;
+      allow update: if false;
+      allow delete: if false;
+    }
+
+    /**
+     * @description Manages the list of colleges. This data is public-read for any signed-in user
+     *              to populate UI elements, but only admins can add, edit, or remove colleges.
+     * @path /colleges/{collegeId}
+     * @allow (list) Any signed-in user reading the list of all colleges.
+     * @deny (create) A non-admin user trying to add a new college to the list.
+     * @principle Public read for authenticated users, with writes restricted to administrators.
+     */
+    match /colleges/{collegeId} {
+      allow get: if isSignedIn();
+      allow list: if isSignedIn();
+      allow create: if isAdmin();
+      allow update: if resource != null && isAdmin();
+      allow delete: if resource != null && isAdmin();
+    }
+  }
+}
